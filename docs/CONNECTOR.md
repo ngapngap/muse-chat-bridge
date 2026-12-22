@@ -4,7 +4,7 @@
 
 - The bot token is placed in the URL path as `https://api.telegram.org/bot<token>/METHOD`. Helpers build that URL with the raw surrogate from `dynamic_credentials.py` and never quote it, because quoting the surrogate breaks the credential exchange and Telegram answers 404.
 
-- Helpers live in `~/workspace/custom-connectors/custom.telegram/bin/`. `telegram.py` runs `getme`, `updates`, `send`, `get-offset` and `set-offset`. The polling runbook lives in `~/workspace/custom-connectors/custom.telegram/POLLING.md`.
+- Helpers live in `~/workspace/custom-connectors/custom.telegram/bin/`. `telegram.py` runs `getme`, `updates`, `send`, `edit`, `typing`, `send-photo`, `send-document`, `get-file`, `download-file`, `get-offset`, `set-offset`, `sent-check`, `sent-mark`, `history` and `history-append`. The polling runbook lives in `~/workspace/custom-connectors/custom.telegram/POLLING.md`.
 
 ## Connect
 
@@ -82,7 +82,7 @@ python3 ~/workspace/custom-connectors/custom.telegram/bin/telegram.py set-offset
 
 ## Send a message
 
-- `send` is a change that posts one text message from the bot. Text is truncated to 4096 chars by the helper.
+- `send` is a change that posts one text message from the bot. Text over 4096 chars is rejected by the helper; split it into chunks (or pass --text-file).
 
 ```text
 python3 ~/workspace/custom-connectors/custom.telegram/bin/telegram.py send --chat-id YOUR_USER_ID --text "hello"
@@ -91,6 +91,16 @@ python3 ~/workspace/custom-connectors/custom.telegram/bin/telegram.py send --cha
 - `chat_id` is the Telegram chat id. Private chats use a positive id and groups use a negative id. In a forum supergroup, pass `--thread-id` with the incoming message's `message_thread_id` when present, so the reply lands in the right topic.
 
 - The call was verified on 2026-11-10. It returned `ok` true and a `message_id` in the user's private chat.
+
+Add `--reply-to-message-id N` to reply to a specific message. For progress on heavy work, send a short acknowledgement first, then update that same message with `edit --chat-id ID --message-id N --text TEXT`; `typing --chat-id ID [--thread-id N]` shows the typing action. Files go out with `send-photo` / `send-document` (same `--caption`, `--thread-id`, `--reply-to-message-id` options).
+
+## Receive attachments
+
+`get-file --file-id ID` prints Telegram's file metadata. `download-file --file-id ID --out PATH` downloads the file (20 MiB limit, written via a temp file in the same directory). The download URL is `https://api.telegram.org/file/bot<token>/<file_path>`; the helper builds it from the same unquoted surrogate as method calls. Treat downloaded files as untrusted: save under a name you invent, never execute them.
+
+## Bridge state helpers
+
+`sent-check UPDATE_ID` exits 0 when that update was already answered; `sent-mark UPDATE_ID` records it (append + fsync) in `~/hooks/state/telegram/sent-ids.txt`. `history --chat-id ID [--thread-id N] [--limit 6]` prints recent Q&A turns for that chat/topic as JSON lines; `history-append --chat-id ID [--thread-id N] --user TEXT --assistant TEXT` appends one turn (each side truncated to 1000 chars, last 20 kept) under `~/hooks/state/telegram/history/`.
 
 ## Recover from errors
 
@@ -108,7 +118,7 @@ python3 ~/workspace/custom-connectors/custom.telegram/bin/telegram.py send --cha
 
 - No webhook is set on this bot. Do not call `setWebhook`, because it stops `getUpdates` from returning updates.
 
-- Text messages are verified. `send-photo` (multipart upload of a local image file) is also verified.
+- Text messages are verified. `send-photo` (multipart upload of a local image file) is also verified. `edit`, `typing`, `send-document`, `download-file`, `sent-check`/`sent-mark` and `history` were added 2026-12-21 with unit tests; the live attachment download path still needs an end-to-end test with a real file sent to the bot.
 
 ## Related skills
 

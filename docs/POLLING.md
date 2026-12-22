@@ -17,18 +17,27 @@ in the token table. The hook costs ~0 tokens when idle.
 
 - **Hook script:** `hooks/telegram-inbox.sh` (installed as
   `~/hooks/scripts/telegram-inbox.sh`), poll every 30s,
-  `telegram.py updates --timeout 25` under `state/poll.lock` (single
+  `telegram.py updates --timeout 27` under `state/poll.lock` (single
   getUpdates consumer). It filters exactly like the old listener (user
   YOUR_USER_ID only; DM replies to everything; groups only on tag, reply to
   the bot, or command), appends qualifying messages to
   `~/hooks/state/telegram/inbox.jsonl`, then advances the offset with
   `set-offset` to max(update_id)+1. It wakes a worker ONLY when a new
   message was queued (or an unprocessed backlog exists); otherwise silent.
+  Since 2026-12-21 queued items also carry caption/attachment metadata
+  (photo/document/video/audio/voice/animation/video_note/sticker), the
+  quoted replied-to message, and an attempt counter: at most 3 worker
+  attempts, then the item lands in
+  `~/hooks/state/telegram/dead-letter.jsonl` with a reason.
 - **Worker:** spawned by the hook only on wake. Drains the inbox
   atomically (flock, move to `processing-<ts>.jsonl`), replies as Muse in
-  Vietnamese via `telegram.py send` / `send-photo`, dedupes with
-  `~/hooks/state/telegram/sent-ids.txt`, deletes the processing file when
-  done. It never calls getUpdates and never touches the offset.
+  Vietnamese via `telegram.py send` / `edit` / `send-photo` /
+  `send-document`, shows progress by editing one acknowledgement message,
+  downloads attachments with `download-file`, reads/appends a short
+  per-chat history (last 6 turns), dedupes with `sent-check`/`sent-mark`
+  on `~/hooks/state/telegram/sent-ids.txt`, requeues or dead-letters
+  failures by attempt count, and deletes the processing file when done.
+  It never calls getUpdates and never touches the offset.
 - **Disabled, not deleted (2026-11-19):** crons `telegram-poll-replies`
   (1m) and `telegram-listener-watchdog` (5m); the listener subagent was
   closed the same day.
@@ -57,6 +66,12 @@ the privacy-OFF setup still apply unchanged.
   with the incoming message's `message_thread_id` when present, so the
   reply lands in the right topic.
 - `send-photo --chat-id ID --photo /path/to/image.png [--caption TEXT] [--thread-id N]` — upload a local image file to the chat via sendPhoto (multipart). Use it for image requests; generate the image first, then send it.
+- `edit --chat-id ID --message-id N --text TEXT` — edit a message the bot sent (progress updates).
+- `typing --chat-id ID [--thread-id N]` — show the typing chat action.
+- `send-document --chat-id ID --document /path [--caption TEXT] [--thread-id N] [--reply-to-message-id N]` — upload a local file via sendDocument.
+- `get-file --file-id ID` / `download-file --file-id ID --out PATH` — attachment metadata / download (20 MiB limit).
+- `sent-check UPDATE_ID` (exit 0 = already answered) / `sent-mark UPDATE_ID` — dedupe state.
+- `history --chat-id ID [--thread-id N] [--limit 6]` / `history-append ... --user TEXT --assistant TEXT` — short per-chat Q&A history.
 - `webhook-info` — show whether a webhook is set and how many updates are pending (should be url "" and pending 0; a set webhook would break getUpdates).
 - `chat-member --chat-id ID --user-id ID` — show one member's status/rights in a chat.
 - `chat-admins --chat-id ID` — list a chat's administrators (creator first).

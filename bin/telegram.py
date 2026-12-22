@@ -10,10 +10,27 @@ Commands:
   getme                              verify the token, print bot id/username
   updates [--offset N]               print pending updates as JSON; with no
                                      --offset, reads state/offset.txt
-  send --chat-id ID --text TEXT [--thread-id N]
+  send --chat-id ID (--text TEXT | --text-file PATH) [--thread-id N]
+             [--reply-to-message-id N]
                                      send one text message (max 4096 chars)
-  get-offset                         print the stored offset, or nothing
-  set-offset N                       store offset N in state/offset.txt
+  edit --chat-id ID --message-id N --text TEXT
+                                     edit a message the bot sent
+  typing --chat-id ID [--thread-id N]
+                                     show the "typing" chat action
+  send-photo --chat-id ID --photo PATH [--caption TEXT] [--thread-id N]
+             [--reply-to-message-id N]
+  send-document --chat-id ID --document PATH [--caption TEXT] [--thread-id N]
+                [--reply-to-message-id N]
+  get-file --file-id ID              print Telegram file metadata as JSON
+  download-file --file-id ID --out PATH
+                                     download a Telegram file (max 20 MiB)
+  get-offset / set-offset N          read/store the getUpdates offset
+  sent-check UPDATE_ID               exit 0 if already answered, 1 if not
+  sent-mark UPDATE_ID                record an answered update_id (fsync)
+  history --chat-id ID [--thread-id N] [--limit N]
+                                     print recent Q&A turns as JSON lines
+  history-append --chat-id ID [--thread-id N] --user TEXT --assistant TEXT
+                                     append one Q&A turn, keep the last 20
 
 Offset rule for the polling job: after handling every update returned by
 `updates`, store max(update_id) + 1 with `set-offset`, even for updates
@@ -21,6 +38,9 @@ that were ignored, so they are not returned again.
 """
 
 import argparse
+import fcntl
+import re
+import tempfile
 import json
 import mimetypes
 import os
@@ -41,6 +61,12 @@ ALLOWED_HOSTS = ["api.telegram.org"]
 CREDENTIAL = "custom.telegram"
 BASE_TEMPLATE = "https://api.telegram.org/bot{}/{}"
 STATE_FILE = Path(__file__).resolve().parent.parent / "state" / "offset.txt"
+HOOK_STATE = Path.home() / "hooks" / "state" / "telegram"
+SENT_IDS_FILE = HOOK_STATE / "sent-ids.txt"
+HISTORY_DIR = HOOK_STATE / "history"
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
+HISTORY_KEEP = 20
+HISTORY_TEXT_LIMIT = 1000
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -59,6 +85,19 @@ def method_url(method):
     return "https://api.telegram.org/bot" + surrogate + "/" + method
 
 
+def file_url(file_path):
+    """Download URL for a Telegram file_path, reusing the same surrogate.
+
+    Telegram serves downloads at /file/bot<token>/<file_path>. The surrogate
+    must stay unquoted in the bot path segment, exactly as in method_url.
+    """
+    base = method_url("")
+    prefix = "https://api.telegram.org/bot"
+    if not base.startswith(prefix):
+        raise DynamicCredentialError("unexpected method url shape")
+    return "https://api.telegram.org/file/bot" + base[len(prefix):] + file_path
+
+
 def call(method, payload=None, query=None, http_timeout=30):
     url = method_url(method)
     if query:
@@ -67,13 +106,24 @@ def call(method, payload=None, query=None, http_timeout=30):
     headers = {"Content-Type": "application/json"} if data else {}
     request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=http_timeout) as response:
-        return read_json_response(response)
+        result = read_json_response(response)
+    if isinstance(result, dict) and result.get("ok") is False:
+        retry = (result.get("parameters") or {}).get("retry_after")
+        raise RuntimeError(
+            f"telegram {method} failed: {result.get('error_code')} "
+            f"{result.get('description')}" + (f" retry_after={retry}" if retry else ""))
+    return result
 
 
-def send_photo(chat_id, photo_path, caption=None, thread_id=None):
-    """POST a photo file to sendPhoto as multipart/form-data."""
-    if not os.path.isfile(photo_path):
-        raise RuntimeError(f"photo file not found: {photo_path}")
+def send_upload(chat_id, field_name, file_path, caption=None, thread_id=None,
+                reply_to_message_id=None, method="sendDocument"):
+    """POST a local file as multipart/form-data (photo or document)."""
+    if not os.path.isfile(file_path):
+        raise RuntimeError(f"file not found: {file_path}")
+    if os.path.getsize(file_path) > 50 * 1024 * 1024:
+        raise RuntimeError("file too large to upload (bot limit 50 MiB)")
+    if caption and len(caption) > 1024:
+        raise RuntimeError("caption over 1024 chars; shorten it instead of truncating")
     boundary = uuid.uuid4().hex
     body = b""
 
@@ -85,26 +135,66 @@ def send_photo(chat_id, photo_path, caption=None, thread_id=None):
 
     field("chat_id", chat_id)
     if caption:
-        field("caption", caption[:1024])
+        field("caption", caption)
     if thread_id is not None:
         field("message_thread_id", thread_id)
-    filename = os.path.basename(photo_path)
-    mime = mimetypes.guess_type(photo_path)[0] or "image/jpeg"
-    with open(photo_path, "rb") as handle:
+    if reply_to_message_id is not None:
+        field("reply_parameters", json.dumps({"message_id": int(reply_to_message_id)}))
+    filename = re.sub(r'["\r\n]', "_", os.path.basename(file_path))
+    mime = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    with open(file_path, "rb") as handle:
         data = handle.read()
     body += f"--{boundary}\r\n".encode("utf-8")
-    body += f'Content-Disposition: form-data; name="photo"; filename="{filename}"\r\n'.encode("utf-8")
+    body += f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
     body += f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
     body += data + b"\r\n"
     body += f"--{boundary}--\r\n".encode("utf-8")
     request = urllib.request.Request(
-        method_url("sendPhoto"),
+        method_url(method),
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
-        return read_json_response(response)
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=120) as response:
+        result = read_json_response(response)
+    if isinstance(result, dict) and result.get("ok") is False:
+        raise RuntimeError(f"telegram {method} failed: {result.get('error_code')} {result.get('description')}")
+    return result
+
+
+def download_file(file_id, out_path):
+    info = call("getFile", payload={"file_id": file_id})
+    result = info.get("result") or {}
+    file_path = result.get("file_path")
+    if not file_path:
+        raise RuntimeError(f"getFile returned no file_path: {str(info)[:200]}")
+    if ".." in file_path or not re.fullmatch(r"[A-Za-z0-9_./-]+", file_path):
+        raise RuntimeError(f"refusing suspicious file_path: {file_path!r}")
+    size = result.get("file_size")
+    if isinstance(size, int) and size > MAX_DOWNLOAD_BYTES:
+        raise RuntimeError(f"file too large: {size} bytes (limit {MAX_DOWNLOAD_BYTES})")
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(file_url(file_path), method="GET")
+    total = 0
+    fd, tmp_name = tempfile.mkstemp(dir=str(out.parent), prefix=".download-", suffix=".part")
+    tmp = Path(tmp_name)
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=120) as response:
+            with os.fdopen(fd, "wb") as handle:
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise RuntimeError(f"download exceeded {MAX_DOWNLOAD_BYTES} bytes")
+                    handle.write(chunk)
+        tmp.replace(out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return {"ok": True, "path": str(out), "bytes": total, "file_path": file_path}
 
 
 def read_offset():
@@ -112,6 +202,89 @@ def read_offset():
         return int(STATE_FILE.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
+
+
+def sent_ids():
+    try:
+        return {line.strip() for line in SENT_IDS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()}
+    except OSError:
+        return set()
+
+
+def mark_sent(update_id):
+    HOOK_STATE.mkdir(parents=True, exist_ok=True)
+    with open(SENT_IDS_FILE, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        ids = [line.strip() for line in handle.read().splitlines() if line.strip()]
+        if str(update_id) not in ids:
+            ids.append(str(update_id))
+        ids = ids[-5000:]
+        handle.seek(0)
+        handle.truncate()
+        handle.write("\n".join(ids) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def history_path(chat_id, thread_id):
+    return HISTORY_DIR / f"{int(chat_id)}-{int(thread_id) if thread_id else 0}.jsonl"
+
+
+def read_history(chat_id, thread_id, limit):
+    path = history_path(chat_id, thread_id)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    turns = []
+    for line in lines[-max(1, limit):]:
+        try:
+            turns.append(json.loads(line))
+        except ValueError:
+            continue
+    return turns
+
+
+def append_history(chat_id, thread_id, user_text, assistant_text):
+    import time
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    path = history_path(chat_id, thread_id)
+    turn = {
+        "date": int(time.time()),
+        "user": (user_text or "")[:HISTORY_TEXT_LIMIT],
+        "assistant": (assistant_text or "")[:HISTORY_TEXT_LIMIT],
+    }
+    with open(str(path) + ".lock", "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except OSError:
+            lines = []
+        lines.append(json.dumps(turn, ensure_ascii=False))
+        lines = lines[-HISTORY_KEEP:]
+        fd, tmp_name = tempfile.mkstemp(dir=str(HISTORY_DIR), prefix=".history-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    return turn
+
+
+def resolve_text(value, file_path, label):
+    if file_path:
+        return Path(file_path).read_text(encoding="utf-8")
+    if value is None:
+        raise RuntimeError(f"missing --{label} or --{label}-file")
+    return value
+
+
+def checked_text(value, file_path):
+    text = resolve_text(value, file_path, "text")
+    if len(text) > 4096:
+        raise RuntimeError(f"text is {len(text)} chars, over the 4096 limit; split it into chunks")
+    return text
 
 
 def main():
@@ -129,16 +302,53 @@ def main():
     updates.add_argument("--timeout", type=int, default=0, help="Long-poll timeout in seconds (0-50, Telegram max 50)")
     send = sub.add_parser("send")
     send.add_argument("--chat-id", required=True)
-    send.add_argument("--text", required=True)
+    send.add_argument("--text", default=None)
+    send.add_argument("--text-file", default=None, help="Read message text from this file instead of --text")
     send.add_argument("--thread-id", type=int, default=None)
+    send.add_argument("--reply-to-message-id", type=int, default=None)
+    edit = sub.add_parser("edit")
+    edit.add_argument("--chat-id", required=True)
+    edit.add_argument("--message-id", required=True, type=int)
+    edit.add_argument("--text", default=None)
+    edit.add_argument("--text-file", default=None)
+    typing = sub.add_parser("typing")
+    typing.add_argument("--chat-id", required=True)
+    typing.add_argument("--thread-id", type=int, default=None)
     send_photo_parser = sub.add_parser("send-photo")
     send_photo_parser.add_argument("--chat-id", required=True)
     send_photo_parser.add_argument("--photo", required=True, help="Local image file path to upload")
     send_photo_parser.add_argument("--caption", default=None)
     send_photo_parser.add_argument("--thread-id", type=int, default=None)
+    send_photo_parser.add_argument("--reply-to-message-id", type=int, default=None)
+    send_doc_parser = sub.add_parser("send-document")
+    send_doc_parser.add_argument("--chat-id", required=True)
+    send_doc_parser.add_argument("--document", required=True, help="Local file path to upload")
+    send_doc_parser.add_argument("--caption", default=None)
+    send_doc_parser.add_argument("--thread-id", type=int, default=None)
+    send_doc_parser.add_argument("--reply-to-message-id", type=int, default=None)
+    get_file = sub.add_parser("get-file")
+    get_file.add_argument("--file-id", required=True)
+    download = sub.add_parser("download-file")
+    download.add_argument("--file-id", required=True)
+    download.add_argument("--out", required=True)
     sub.add_parser("get-offset")
     set_offset = sub.add_parser("set-offset")
     set_offset.add_argument("offset", type=int)
+    sent_check = sub.add_parser("sent-check")
+    sent_check.add_argument("update_id")
+    sent_mark = sub.add_parser("sent-mark")
+    sent_mark.add_argument("update_id")
+    history = sub.add_parser("history")
+    history.add_argument("--chat-id", required=True)
+    history.add_argument("--thread-id", type=int, default=None)
+    history.add_argument("--limit", type=int, default=6)
+    history_append = sub.add_parser("history-append")
+    history_append.add_argument("--chat-id", required=True)
+    history_append.add_argument("--thread-id", type=int, default=None)
+    history_append.add_argument("--user", default=None)
+    history_append.add_argument("--user-file", default=None)
+    history_append.add_argument("--assistant", default=None)
+    history_append.add_argument("--assistant-file", default=None)
     args = parser.parse_args()
 
     try:
@@ -158,23 +368,71 @@ def main():
                 query["offset"] = offset
             print(json.dumps(call("getUpdates", query=query, http_timeout=timeout + 15), ensure_ascii=False))
         elif args.command == "send":
-            text = args.text[:4096]
-            payload = {"chat_id": int(args.chat_id), "text": text}
+            payload = {"chat_id": int(args.chat_id), "text": checked_text(args.text, args.text_file)}
             if args.thread_id is not None:
                 payload["message_thread_id"] = args.thread_id
+            if args.reply_to_message_id is not None:
+                payload["reply_parameters"] = {"message_id": args.reply_to_message_id}
             print(json.dumps(call("sendMessage", payload=payload), ensure_ascii=False))
+        elif args.command == "edit":
+            payload = {"chat_id": int(args.chat_id), "message_id": args.message_id,
+                       "text": checked_text(args.text, args.text_file)}
+            print(json.dumps(call("editMessageText", payload=payload), ensure_ascii=False))
+        elif args.command == "typing":
+            payload = {"chat_id": int(args.chat_id), "action": "typing"}
+            if args.thread_id is not None:
+                payload["message_thread_id"] = args.thread_id
+            print(json.dumps(call("sendChatAction", payload=payload), ensure_ascii=False))
         elif args.command == "send-photo":
-            print(json.dumps(send_photo(int(args.chat_id), args.photo, caption=args.caption, thread_id=args.thread_id), ensure_ascii=False))
+            print(json.dumps(send_upload(int(args.chat_id), "photo", args.photo,
+                                         caption=args.caption, thread_id=args.thread_id,
+                                         reply_to_message_id=args.reply_to_message_id,
+                                         method="sendPhoto"), ensure_ascii=False))
+        elif args.command == "send-document":
+            print(json.dumps(send_upload(int(args.chat_id), "document", args.document,
+                                         caption=args.caption, thread_id=args.thread_id,
+                                         reply_to_message_id=args.reply_to_message_id,
+                                         method="sendDocument"), ensure_ascii=False))
+        elif args.command == "get-file":
+            print(json.dumps(call("getFile", payload={"file_id": args.file_id}), ensure_ascii=False))
+        elif args.command == "download-file":
+            print(json.dumps(download_file(args.file_id, args.out), ensure_ascii=False))
         elif args.command == "get-offset":
             offset = read_offset()
             print(offset if offset is not None else "")
         elif args.command == "set-offset":
             STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            STATE_FILE.write_text(str(args.offset), encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=str(STATE_FILE.parent), prefix=".offset-", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(str(args.offset))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, STATE_FILE)
             print(args.offset)
+        elif args.command == "sent-check":
+            try:
+                found = str(args.update_id) in sent_ids()
+            except Exception as exc:
+                print(f"error: sent-check failed: {exc}", file=sys.stderr)
+                raise SystemExit(3)
+            raise SystemExit(0 if found else 1)
+        elif args.command == "sent-mark":
+            mark_sent(args.update_id)
+            print(json.dumps({"ok": True, "update_id": str(args.update_id)}))
+        elif args.command == "history":
+            for turn in read_history(args.chat_id, args.thread_id, args.limit):
+                print(json.dumps(turn, ensure_ascii=False))
+        elif args.command == "history-append":
+            print(json.dumps(append_history(args.chat_id, args.thread_id,
+                                            resolve_text(args.user, args.user_file, "user"),
+                                            resolve_text(args.assistant, args.assistant_file, "assistant")),
+                             ensure_ascii=False))
     except DynamicCredentialError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(1)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

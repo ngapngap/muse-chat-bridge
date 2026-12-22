@@ -18,7 +18,7 @@ on Telegram, in near-realtime.
   setup polls.
 - **Event hook `telegram-inbox`** (since 2026-11-19, current design): a Muse
   hook runs `hooks/telegram-inbox.sh` every 30 seconds. The script long-polls
-  `updates --timeout 25` under `state/poll.lock`, filters with the group rule
+  `updates --timeout 27` under `state/poll.lock`, filters with the group rule
   below, queues qualifying messages to `~/hooks/state/telegram/inbox.jsonl`,
   then advances the offset — and wakes a worker agent ONLY when a message was
   queued. When idle it costs ~0 tokens. The worker (prompt in
@@ -121,7 +121,7 @@ within a minute.
 
 | File | What it is |
 | --- | --- |
-| `bin/telegram.py` | Bot API helper: `getme`, `updates [--timeout N]`, `send`, `send-photo`, `chat-member`, `chat-admins`, `webhook-info`, `get-offset`, `set-offset` |
+| `bin/telegram.py` | Bot API helper: `getme`, `updates [--timeout N]`, `send`, `edit`, `typing`, `send-photo`, `send-document`, `get-file`, `download-file`, `chat-member`, `chat-admins`, `webhook-info`, `get-offset`, `set-offset`, `sent-check`, `sent-mark`, `history`, `history-append` |
 | `hooks/telegram-inbox.sh` | Hook script: polls `getUpdates`, filters with the group rule, queues to the inbox, wakes the worker only on real messages |
 | `hooks/telegram-inbox-worker.md` | Worker prompt: how the woken agent drains the inbox and replies |
 | `docs/CONNECTOR.md` | Connector doc: credential setup, commands, error recovery |
