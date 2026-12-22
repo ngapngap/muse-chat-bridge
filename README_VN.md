@@ -1,3 +1,5 @@
+> **Gửi link repo này cho bot Muse của bạn:** https://github.com/ngapngap/muse-chat-bridge/
+
 # muse-chat-bridge
 
 English: [README.md](README.md)

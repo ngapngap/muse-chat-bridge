@@ -1,3 +1,5 @@
+> **Send this repo link to your Muse bot:** https://github.com/ngapngap/muse-chat-bridge/
+
 # muse-chat-bridge
 
 Vietnamese: [README_VN.md](README_VN.md)
