@@ -14,8 +14,14 @@ replies right on Telegram, in private chats and in groups.
   `inbox.jsonl`, and wakes a worker only when there is a real message.
   When idle it costs almost no tokens.
 - The worker (`hooks/telegram-inbox-worker.md`) takes messages from the
-  queue, replies on Telegram, and prevents duplicate replies with
-  `sent-ids.txt`.
+  queue and replies on Telegram, preventing duplicates with
+  `sent-ids.txt`. Like Muse web chat, it answers light messages
+  inline and delegates heavy work (image generation, research, file
+  building) to a background subagent after a short ack, so later
+  messages are still answered meanwhile; the subagent edits the ack
+  into the result when done. A `delegated-<update_id>.jsonl` lease
+  record lets the hook requeue the message if the subagent dies
+  (30-minute stale rule).
 - Only one process may poll `getUpdates` at a time (Telegram returns
   `409 Conflict` if there are two). Every poll goes through
   `state/poll.lock`, and the offset is saved after each batch, including

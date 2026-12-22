@@ -173,3 +173,16 @@ steps below (the listener has died and this run is the fallback).
   unless privacy mode is disabled in BotFather (`/setprivacy` -> Disable).
 - This bot does no mail work. The mail-code Worker is separate
   (`resend-code-filter`) and must not be touched by this bridge.
+
+## Heavy work delegates to a subagent (like Muse web chat)
+
+The worker answers light messages inline and delegates heavy work
+(image generation, research, file building, >~30s) to a background
+subagent after a short ack, so later messages are answered meanwhile.
+Ownership: worker writes `delegated-<update_id>.jsonl` lease record
+in `~/hooks/state/telegram/` before ack+spawn; subagent touches it while
+working, edits the ack into the final result itself, then sent-mark +
+history-append, then deletes the record. Ack is never sent-marked.
+If the subagent dies, the record goes stale after 30m and the hook
+requeues attempt+1 (dead-letter at cap); sent-check prevents a
+duplicate final answer. Light replies may overtake heavy results.

@@ -35,10 +35,13 @@ mkdir -p "$HOOK_DIR"
 
 now_s() { date +%s; }
 
-# --- Crash recovery: requeue stale processing files (live mode only). ---
+# --- Crash recovery: requeue stale processing/delegated files. ---
 # Each requeue burns one attempt; attempt >= 3 goes to the dead letter.
+# delegated-<update_id>.jsonl is the lease record for heavy work the
+# worker handed to a subagent; the subagent touches it while working
+# and deletes it after final delivery + sent-mark.
 if [ "$DRY" != "1" ]; then
-  for proc in "$HOOK_DIR"/processing-*.jsonl; do
+  for proc in "$HOOK_DIR"/processing-*.jsonl "$HOOK_DIR"/delegated-*.jsonl; do
     [ -f "$proc" ] || continue
     age=$(( $(now_s) - $(stat -c %Y "$proc") ))
     if [ "$age" -gt 1800 ]; then

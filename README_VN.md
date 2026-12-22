@@ -13,7 +13,12 @@ trên Telegram, cả chat riêng lẫn trong nhóm.
   long-poll 27 giây, lọc tin, xếp vào hàng đợi `inbox.jsonl` và chỉ đánh
   thức worker khi có tin thật. Lúc rảnh gần như không tốn token.
 - Worker (`hooks/telegram-inbox-worker.md`) lấy tin trong hàng đợi, trả lời
-  trên Telegram và chống trả lời trùng bằng `sent-ids.txt`.
+  trên Telegram và chống trả lời trùng bằng `sent-ids.txt`. Giống chat
+  Muse trên web: tin nhẹ trả lời ngay, việc nặng (tạo ảnh, nghiên cứu,
+  làm file) được ack ngắn rồi đẩy cho subagent chạy nền, tin sau vẫn
+  được trả lời trong lúc chờ; subagent sửa ack thành kết quả khi xong.
+  Bản ghi thuê `delegated-<update_id>.jsonl` giúp hook đưa tin lại hàng
+  đợi nếu subagent chết (quy tắc cũ 30 phút).
 - Chỉ một tiến trình được poll `getUpdates` tại một thời điểm (Telegram
   trả `409 Conflict` nếu có hai). Mọi vòng poll đi qua `state/poll.lock`,
   offset được lưu sau mỗi đợt tin kể cả tin bị bỏ qua.
