@@ -1,59 +1,66 @@
 # telegram-muse-control
 
-Bản tiếng Việt: [README_VN.md](README_VN.md)
+Vietnamese: [README_VN.md](README_VN.md)
 
-Điều khiển Muse qua bot Telegram: nhắn cho bot, Muse đọc và trả lời ngay
-trên Telegram, cả chat riêng lẫn trong nhóm.
+Control Muse through a Telegram bot: message the bot and Muse reads and
+replies right on Telegram, in private chats and in groups.
 
-## Cách hoạt động
+## How it works
 
-- Bot dùng Telegram Bot API, long-poll `getUpdates`. Không đặt webhook,
-  không qua relay trung gian.
-- Một event hook của Muse (`hooks/telegram-inbox.sh`) chạy mỗi 30 giây,
-  long-poll 27 giây, lọc tin, xếp vào hàng đợi `inbox.jsonl` và chỉ đánh
-  thức worker khi có tin thật. Lúc rảnh gần như không tốn token.
-- Worker (`hooks/telegram-inbox-worker.md`) lấy tin trong hàng đợi, trả lời
-  trên Telegram và chống trả lời trùng bằng `sent-ids.txt`.
-- Chỉ một tiến trình được poll `getUpdates` tại một thời điểm (Telegram
-  trả `409 Conflict` nếu có hai). Mọi vòng poll đi qua `state/poll.lock`,
-  offset được lưu sau mỗi đợt tin kể cả tin bị bỏ qua.
+- The bot uses the Telegram Bot API with long-poll `getUpdates`. No
+  webhook, no intermediary relay.
+- A Muse event hook (`hooks/telegram-inbox.sh`) runs every 30 seconds,
+  long-polls for 27 seconds, filters messages, queues them in
+  `inbox.jsonl`, and wakes a worker only when there is a real message.
+  When idle it costs almost no tokens.
+- The worker (`hooks/telegram-inbox-worker.md`) takes messages from the
+  queue, replies on Telegram, and prevents duplicate replies with
+  `sent-ids.txt`.
+- Only one process may poll `getUpdates` at a time (Telegram returns
+  `409 Conflict` if there are two). Every poll goes through
+  `state/poll.lock`, and the offset is saved after each batch, including
+  skipped messages.
 
-## Tính năng
+## Features
 
-- Chat riêng: trả lời mọi tin.
-- Nhóm: chỉ trả lời khi được tag `@bot`, khi tin là reply vào tin của bot,
-  hoặc là lệnh bắt đầu bằng `/`. Tin khác bỏ qua lặng lẽ.
-- Đọc text và caption; tải file đính kèm tối đa 20 MiB để xử lý.
-- Hiểu ngữ cảnh tin được reply (quoted), nhớ 6 lượt hỏi–đáp gần nhất
-  theo từng chat.
-- Gửi ảnh và tài liệu (`send-photo`, `send-document`).
-- Việc lâu: gửi một tin "đang làm" ngắn rồi sửa (edit) tin đó thành kết
-  quả, thay vì spam nhiều tin.
-- Tin lỗi được thử lại tối đa 3 lần, sau đó vào `dead-letter.jsonl` kèm
-  lý do thay vì lặp vô hạn.
-- Nhóm forum: trả lời đúng topic của tin gốc.
+- Private chats: replies to every message.
+- Groups: replies only when tagged `@bot`, when the message replies to
+  the bot, or when it is a command starting with `/`. Other messages are
+  silently ignored.
+- Reads text and captions; downloads attachments up to 20 MiB for
+  processing.
+- Understands quoted (replied-to) message context and remembers the last
+  6 Q&A turns per chat.
+- Sends photos and documents (`send-photo`, `send-document`).
+- Long-running work: sends one short "working on it" message, then edits
+  that message into the result instead of spamming new ones.
+- Failed messages are retried up to 3 times, then go to
+  `dead-letter.jsonl` with a reason instead of looping forever.
+- Forum groups: replies in the same topic as the original message.
 
-## Cài đặt
+## Setup
 
-1. Tạo bot bằng @BotFather, đăng ký token vào kho credential của Muse
-   (connector `custom.telegram`). Token không bao giờ nằm trong repo,
-   trong tham số lệnh hay trong log.
-2. Tắt privacy mode cho bot: @BotFather → `/setprivacy` → Disable, rồi
-   gỡ bot khỏi nhóm và thêm lại. Kiểm tra bằng `getme`:
-   `can_read_all_group_messages` phải là `true`. Privacy tắt để bot nhận
-   đủ tin nhóm; việc lọc tin nào trả lời do hook tự làm.
-3. Điền bot id, user id và danh sách chat được phép (`ALLOWED_CHATS`)
-   trong `hooks/telegram-inbox.sh` và prompt worker.
-4. Cài hook: đăng ký `hooks/telegram-inbox.sh` làm script của event hook
-   chu kỳ 30 giây, prompt worker lấy từ `hooks/telegram-inbox-worker.md`.
+1. Create a bot with @BotFather and register the token in Muse's
+   credential store (connector `custom.telegram`). The token never lives
+   in the repo, in command arguments, or in logs.
+2. Turn off privacy mode for the bot: @BotFather → `/setprivacy` →
+   Disable, then remove the bot from the group and add it back. Verify
+   with `getme`: `can_read_all_group_messages` must be `true`. Privacy is
+   off so the bot receives all group messages; the hook itself decides
+   which ones to answer.
+3. Fill in the bot id, user id, and allowed chats (`ALLOWED_CHATS`) in
+   `hooks/telegram-inbox.sh` and the worker prompt.
+4. Install the hook: register `hooks/telegram-inbox.sh` as the script of
+   an event hook with a 30-second cycle, with the worker prompt from
+   `hooks/telegram-inbox-worker.md`.
 
-## Cấu trúc
+## Structure
 
-| File | Nội dung |
+| File | Contents |
 | --- | --- |
-| `bin/telegram.py` | Helper Bot API: `getme`, `updates`, `send`, `edit`, `typing`, `send-photo`, `send-document`, `get-file`, `download-file`, `chat-member`, `chat-admins`, `webhook-info`, `get-offset`, `set-offset`, `sent-check`, `sent-mark`, `history`, `history-append` |
-| `hooks/telegram-inbox.sh` | Script hook: poll, lọc theo luật nhóm, xếp hàng đợi, đánh thức worker |
-| `hooks/telegram-inbox-worker.md` | Prompt của worker trả lời tin |
-| `docs/CONNECTOR.md` | Tài liệu connector: credential, lệnh, xử lý lỗi |
-| `docs/POLLING.md` | Runbook polling: thiết kế hook, luật nhóm, phương án dự phòng |
-| `connector.yaml` | Khai báo custom connector `custom.telegram` |
+| `bin/telegram.py` | Bot API helper: `getme`, `updates`, `send`, `edit`, `typing`, `send-photo`, `send-document`, `get-file`, `download-file`, `chat-member`, `chat-admins`, `webhook-info`, `get-offset`, `set-offset`, `sent-check`, `sent-mark`, `history`, `history-append` |
+| `hooks/telegram-inbox.sh` | Hook script: poll, filter by group rules, queue, wake the worker |
+| `hooks/telegram-inbox-worker.md` | Prompt for the message-reply worker |
+| `docs/CONNECTOR.md` | Connector docs: credentials, commands, error handling |
+| `docs/POLLING.md` | Polling runbook: hook design, group rules, fallback options |
+| `connector.yaml` | Declares the `custom.telegram` custom connector |

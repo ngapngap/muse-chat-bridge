@@ -1,5 +1,7 @@
 # telegram-muse-control
 
+English: [README.md](README.md)
+
 Điều khiển Muse qua bot Telegram: nhắn cho bot, Muse đọc và trả lời ngay
 trên Telegram, cả chat riêng lẫn trong nhóm.
 
