@@ -54,8 +54,12 @@ replies right on Telegram, in private chats and in groups.
    with `getme`: `can_read_all_group_messages` must be `true`. Privacy is
    off so the bot receives all group messages; the hook itself decides
    which ones to answer.
-3. Fill in the bot id, user id, and allowed chats (`ALLOWED_CHATS`) in
-   `hooks/telegram-inbox.sh` and the worker prompt.
+3. Set the identity in the hook environment — `TELEGRAM_BOT_ID`,
+   `TELEGRAM_BOT_USERNAME`, `TELEGRAM_USER_ID`, and
+   `TELEGRAM_ALLOWED_CHATS` (comma-separated DM + group chat ids) —
+   and fill in the worker prompt. The hook refuses to queue anything
+   (loudly, via its failure counter) until these are set; there are
+   no placeholder defaults to edit into the script.
 4. Install the hook: register `hooks/telegram-inbox.sh` as the script of
    an event hook with a 30-second cycle, with the worker prompt from
    `hooks/telegram-inbox-worker.md`.

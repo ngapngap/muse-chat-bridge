@@ -41,6 +41,8 @@ written every iteration.
 Configuration is by environment (no ids or secrets in this file):
   ZALO_USER_ID          owner user id (required)
   ZALO_BOT_NAMES        comma-separated bot display/account names (required)
+  ZALO_BOT_ID           bot account id (optional; makes group
+                        reply-to-bot detection exact instead of by name)
   ZALO_HELPER           path to zalo.py (default: connector bin)
   ZALO_STATE_DIR        connector state dir (queue/, poll.lock, heartbeat)
   ZALO_HOOK_STATE_DIR   hook state dir (inbox.jsonl, sent-ids.txt)
@@ -83,7 +85,14 @@ class Config:
             "ZALO_HOOK_STATE_DIR", str(HOME / "hooks/state/zalo")))
         self.bridge_dir = Path(os.environ.get(
             "ZALO_BRIDGE_DIR", str(HOME / "workspace/zalo-bridge")))
-        self.poll_timeout = int(os.environ.get("ZALO_POLL_TIMEOUT_S", "30"))
+        self.bot_id = os.environ.get("ZALO_BOT_ID", "").strip()
+        try:
+            self.poll_timeout = int(os.environ.get("ZALO_POLL_TIMEOUT_S", "30"))
+        except ValueError:
+            self.poll_timeout = 30
+        # Zalo long-poll is ~30s; a 0/negative/huge value would spin
+        # or hang capture, so clamp instead of trusting the env.
+        self.poll_timeout = max(5, min(60, self.poll_timeout))
 
     @property
     def queue_dir(self):
@@ -197,7 +206,7 @@ def filter_updates(cfg, results, seen):
         if not isinstance(msg, dict):
             continue
         mid = msg.get("message_id")
-        if not mid or mid in seen:
+        if not mid or mid in seen or str(mid) in seen:
             continue
         event = upd.get("event_name", "")
         chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
@@ -212,14 +221,24 @@ def filter_updates(cfg, results, seen):
             if from_id != cfg.user_id:
                 continue
         else:
-            reply_ref = (msg.get("reply_to_message")
-                         or msg.get("reply_to_message_id")
-                         or msg.get("quoted_message"))
+            # Group: mention, command, or a reply TO THE BOT. Any
+            # reply used to qualify, so members replying to each
+            # other triggered the bot; any image/file did too, so
+            # every group photo got the "cannot read" reply. Media
+            # now qualifies in DM only (handled above); in a group it
+            # needs a mention/command like everything else.
+            rtm0 = msg.get("reply_to_message") or msg.get("quoted_message")
+            reply_to_bot = False
+            if isinstance(rtm0, dict):
+                q_from = rtm0.get("from") if isinstance(
+                    rtm0.get("from"), dict) else {}
+                if cfg.bot_id and str(q_from.get("id")) == cfg.bot_id:
+                    reply_to_bot = True
+                elif q_from.get("display_name") in cfg.bot_names:
+                    reply_to_bot = True
             mentioned = any(name in text for name in cfg.bot_names)
             is_command = text.startswith("/")
-            is_media = event in ("message.image.received",
-                                 "message.unsupported.received")
-            if not (mentioned or is_command or reply_ref or is_media):
+            if not (mentioned or is_command or reply_to_bot):
                 continue
         reply_to = None
         quoted = None
@@ -248,6 +267,7 @@ def filter_updates(cfg, results, seen):
             "attempt": 0,
         })
         seen.add(mid)
+        seen.add(str(mid))
     return qualifying
 
 
@@ -261,7 +281,9 @@ def read_seen(cfg):
     except OSError:
         pass
     try:
-        seen.update(json.loads(cfg.seen_json.read_text(encoding="utf-8")))
+        stored = json.loads(cfg.seen_json.read_text(encoding="utf-8"))
+        if isinstance(stored, list):
+            seen.update(str(x) for x in stored)
     except (OSError, ValueError):
         pass
     try:
@@ -295,6 +317,29 @@ def process_queue_file(cfg, path):
                     out.write(json.dumps(item, ensure_ascii=False) + "\n")
                 out.flush()
                 os.fsync(out.fileno())
+            # Persist queued ids to seen.json (capped): once the
+            # worker drains the inbox, inbox+sent-ids no longer cover
+            # an item that is being processed but not yet answered,
+            # so a reprocessed queue file could queue it twice.
+            try:
+                stored = json.loads(
+                    cfg.seen_json.read_text(encoding="utf-8"))
+                if not isinstance(stored, list):
+                    stored = []
+            except (OSError, ValueError):
+                stored = []
+            for item in qualifying:
+                mid = str(item["message_id"])
+                if mid not in stored:
+                    stored.append(mid)
+            stored = stored[-5000:]
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            tmp = str(cfg.seen_json) + f".tmp{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(stored))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, cfg.seen_json)
     return {
         "total": len(results),
         "qualifying": len(qualifying),
@@ -418,8 +463,14 @@ def main():
     args = parser.parse_args()
 
     cfg = Config()
-    if not cfg.user_id or not cfg.bot_names:
-        print("ZALO_USER_ID and ZALO_BOT_NAMES must be set", file=sys.stderr)
+    # Reject unset AND unfilled-placeholder config: a placeholder id
+    # passes a non-empty check while the DM filter matches nobody, so
+    # a fresh install silently drops every message.
+    if (not cfg.user_id or not cfg.bot_names
+            or cfg.user_id.startswith("YOUR_")
+            or any(name.startswith("YOUR_") for name in cfg.bot_names)):
+        print("ZALO_USER_ID and ZALO_BOT_NAMES must be set to real "
+              "values (not YOUR_* placeholders)", file=sys.stderr)
         return 2
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     cfg.queue_dir.mkdir(parents=True, exist_ok=True)

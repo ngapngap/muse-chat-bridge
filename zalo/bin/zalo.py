@@ -135,15 +135,23 @@ def _post(method, data, content_type, http_timeout=30):
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=http_timeout) as response:
-            return read_json_response(response)
+            result = read_json_response(response)
+            if not isinstance(result, dict):
+                return {"ok": False, "error": "non-object JSON from API"}
+            return result
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read().decode("utf-8", errors="replace")
-            return json.loads(body)
+            result = json.loads(body)
+            if not isinstance(result, dict):
+                return {"ok": False, "error": f"HTTP {exc.code}"}
+            return result
         except (ValueError, UnicodeDecodeError):
             return {"ok": False, "error": f"HTTP {exc.code}"}
     except urllib.error.URLError as exc:
         return {"ok": False, "error": f"network error: {exc.reason}"}
+    except (TimeoutError, OSError) as exc:
+        return {"ok": False, "error": f"network error: {exc}"}
 
 
 def call(method, payload=None, http_timeout=30):
@@ -256,18 +264,24 @@ def sent_ids():
 
 def mark_sent(message_id):
     HOOK_STATE.mkdir(parents=True, exist_ok=True)
-    with open(SENT_IDS_FILE, "a+", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.seek(0)
-        ids = [line.strip() for line in handle.read().splitlines() if line.strip()]
+    # Lock a sidecar file and replace atomically: truncating in place
+    # let a concurrent sent_ids() reader (which takes no lock) observe
+    # an empty file and pass the duplicate check.
+    with open(str(SENT_IDS_FILE) + ".lock", "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        ids = [line.strip() for line in
+               (SENT_IDS_FILE.read_text(encoding="utf-8").splitlines()
+                if SENT_IDS_FILE.exists() else []) if line.strip()]
         if str(message_id) not in ids:
             ids.append(str(message_id))
         ids = ids[-5000:]
-        handle.seek(0)
-        handle.truncate()
-        handle.write("\n".join(ids) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+        fd, tmp_name = tempfile.mkstemp(dir=str(HOOK_STATE),
+                                        prefix=".sent-ids-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(ids) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, SENT_IDS_FILE)
 
 
 def history_path(chat_id):
@@ -284,7 +298,9 @@ def read_history(chat_id, limit):
     except OSError:
         return []
     turns = []
-    for line in lines[-max(1, limit):]:
+    if limit <= 0:
+        return []
+    for line in lines[-limit:]:
         try:
             turns.append(json.loads(line))
         except ValueError:
@@ -329,6 +345,8 @@ def resolve_text(value, file_path, label):
 
 def split_chunks(text):
     """Split text into <=2000-char chunks, preferring line boundaries."""
+    if not text.strip():
+        return []
     chunks = []
     for line in text.split("\n"):
         while len(line) > MAX_MESSAGE_LENGTH:
@@ -343,7 +361,7 @@ def split_chunks(text):
             merged[-1] += "\n" + piece
         else:
             merged.append(piece)
-    return [c for c in merged if c != ""] or [""]
+    return [c for c in merged if c != ""]
 
 
 def prep():
@@ -368,6 +386,7 @@ def prep():
     if processing_file is not None:
         sent = sent_ids()
         history_cache = {}
+        seen_in_batch = set()
         for line in processing_file.read_text(
                 encoding="utf-8").splitlines():
             if not line.strip():
@@ -377,8 +396,12 @@ def prep():
             except ValueError:
                 item = {"raw": line[:2000]}
             if isinstance(item, dict):
+                mid = item.get("message_id")
                 item["already_sent"] = (
-                    str(item.get("message_id")) in sent)
+                    str(mid) in sent
+                    or (mid is not None and str(mid) in seen_in_batch))
+                if mid is not None:
+                    seen_in_batch.add(str(mid))
                 chat_id = item.get("chat_id")
                 if chat_id not in history_cache:
                     # Prep output is model input for the reply turn:
@@ -406,7 +429,9 @@ def reply(args):
     quoting and no temp files. --no-mark is for acks (never marked,
     no history). Already-marked message_ids are skipped, not resent."""
     payload = json.loads(sys.stdin.read())
-    text = payload["text"]
+    text = payload.get("text") if isinstance(payload, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError('reply stdin JSON needs a non-empty "text"')
     if not args.no_mark and str(args.message_id) in sent_ids():
         print(json.dumps({"ok": True, "skipped": "already_sent"}))
         return
@@ -421,16 +446,40 @@ def reply(args):
         result = call("sendMessage", payload=body)
         results.append(result)
         if not result.get("ok"):
-            print(json.dumps(result, ensure_ascii=False))
+            if i > 0 and not args.no_mark:
+                # Earlier chunks already delivered: mark so a requeue
+                # does not resend them (duplicate), and report exactly
+                # which chunk failed so the remainder can be resent.
+                mark_sent(args.message_id)
+                print(json.dumps(
+                    {"ok": False, "sent_chunks": i, "failed_chunk": i,
+                     "error": result}, ensure_ascii=False))
+            else:
+                print(json.dumps(result, ensure_ascii=False))
             raise SystemExit(1)
     if not args.no_mark:
-        mark_sent(args.message_id)
-        append_history(args.chat_id, payload.get("user_text", ""), text)
-    if args.cleanup_processing:
         try:
-            os.unlink(args.cleanup_processing)
-        except OSError:
-            pass
+            mark_sent(args.message_id)
+        except Exception as exc:  # already delivered; exiting non-zero
+            # would requeue and duplicate. Warn loudly instead.
+            print(f"warning: sent-mark failed: {exc}", file=sys.stderr)
+        try:
+            append_history(args.chat_id, payload.get("user_text", ""), text)
+        except Exception as exc:  # already sent+marked; failing here
+            # would requeue and duplicate the reply.
+            print(f"warning: history-append failed: {exc}", file=sys.stderr)
+    if args.cleanup_processing:
+        from pathlib import Path as _P
+        target = _P(args.cleanup_processing).resolve()
+        if (target.parent == HOOK_STATE.resolve()
+                and target.name.startswith("processing-")
+                and target.suffix == ".jsonl"):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        else:
+            print(f"warning: refusing cleanup of {target}", file=sys.stderr)
     print(json.dumps({"ok": True, "chunks": len(results),
                       "marked": not args.no_mark}))
 
@@ -526,6 +575,8 @@ def main():
             emit(result)
         elif args.command == "send":
             text = resolve_text(args.text, args.text_file, "text")
+            if not text.strip():
+                raise ValueError("text is empty")
             results = []
             failed = False
             for i, chunk in enumerate(split_chunks(text)):
@@ -548,9 +599,14 @@ def main():
         elif args.command == "send-photo":
             payload = {"chat_id": args.chat_id, "photo": args.photo_url}
             if args.caption:
-                payload["caption"] = args.caption[:MAX_MESSAGE_LENGTH]
-                if args.parse_mode:
-                    payload["parse_mode"] = args.parse_mode
+                if len(args.caption) > MAX_MESSAGE_LENGTH:
+                    raise ValueError(
+                        f"caption is {len(args.caption)} chars, "
+                        f"max {MAX_MESSAGE_LENGTH}; shorten it instead "
+                        "of silently truncating")
+                payload["caption"] = args.caption
+            if args.parse_mode:
+                payload["parse_mode"] = args.parse_mode
             emit(call("sendPhoto", payload=payload))
         elif args.command == "send-file":
             emit(send_file(args.chat_id, file_path=args.file,

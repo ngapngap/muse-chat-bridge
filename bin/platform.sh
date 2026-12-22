@@ -58,6 +58,20 @@ for adapter in "${ADAPTERS[@]}"; do
   while IFS= read -r rel; do
     if [ -f "$ROOT/$rel" ]; then
       echo "  ok      $rel"
+      # A file that exists but does not parse, or still carries
+      # template placeholders, is not installable — say so here
+      # instead of letting the first poll fail silently.
+      case "$rel" in
+        *.py)
+          python3 -m py_compile "$ROOT/$rel" 2>/dev/null \
+            || { echo "  SYNTAX  $rel does not compile" >&2; fail=1; } ;;
+        *.sh)
+          bash -n "$ROOT/$rel" 2>/dev/null \
+            || { echo "  SYNTAX  $rel does not parse" >&2; fail=1; } ;;
+      esac
+      if grep -q 'YOUR_' "$ROOT/$rel" 2>/dev/null; then
+        echo "  TODO    $rel still contains YOUR_* placeholders (fill in via env/unit/worker prompt before installing)"
+      fi
     else
       echo "  MISSING $rel" >&2
       fail=1

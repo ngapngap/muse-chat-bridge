@@ -21,9 +21,21 @@
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
-TG_STATE="$HOME/workspace/custom-connectors/custom.telegram/state"
-TG_HELPER="$HOME/workspace/custom-connectors/custom.telegram/bin/telegram.py"
-HOOK_DIR="$HOME/hooks/state/telegram"
+TG_STATE="${TELEGRAM_STATE_DIR:-$HOME/workspace/custom-connectors/custom.telegram/state}"
+TG_HELPER="${TELEGRAM_HELPER:-$HOME/workspace/custom-connectors/custom.telegram/bin/telegram.py}"
+HOOK_DIR="${TELEGRAM_HOOK_STATE_DIR:-$HOME/hooks/state/telegram}"
+# Identity config comes from the environment (hook definition env), never
+# from editing placeholders into this file: an unfilled placeholder used
+# to be a bare Python name, crashing the filter on every poll so the
+# offset never advanced and no message was ever queued.
+#   TELEGRAM_BOT_ID        numeric bot id (from getme)
+#   TELEGRAM_BOT_USERNAME  bot username without '@'
+#   TELEGRAM_USER_ID       owner user id (DM chat id)
+#   TELEGRAM_ALLOWED_CHATS comma-separated chat ids (DM + groups)
+export TELEGRAM_BOT_ID="${TELEGRAM_BOT_ID:-}"
+export TELEGRAM_BOT_USERNAME="${TELEGRAM_BOT_USERNAME:-}"
+export TELEGRAM_USER_ID="${TELEGRAM_USER_ID:-}"
+export TELEGRAM_ALLOWED_CHATS="${TELEGRAM_ALLOWED_CHATS:-}"
 INBOX="$HOOK_DIR/inbox.jsonl"
 INBOX_LOCK="$HOOK_DIR/inbox.lock"
 DEAD_LETTER="$HOOK_DIR/dead-letter.jsonl"
@@ -31,7 +43,10 @@ FAILURES="$HOOK_DIR/failures.txt"
 LAST_AUTH_WAKE="$HOOK_DIR/last-auth-wake.txt"
 LAST_WAKE="$HOOK_DIR/last-wake.txt"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
-mkdir -p "$HOOK_DIR"
+# Fresh install: the state dirs may not exist yet. Create them before
+# anything redirects into them — a failed `exec 9>poll.lock` redirection
+# kills a non-interactive bash outright, `|| handler` notwithstanding.
+mkdir -p "$HOOK_DIR" "$TG_STATE"
 
 now_s() { date +%s; }
 
@@ -51,6 +66,40 @@ proc_path, inbox_path, dead_path, lock_path = sys.argv[1:5]
 requeued = dead = 0
 with open(lock_path, "w") as lock_f:
     fcntl.flock(lock_f, fcntl.LOCK_EX)
+    # Re-check staleness under the lock: the shell checked the age
+    # before spawning us, and a live subagent may have touched its
+    # lease since. Requeueing a live lease duplicates the work.
+    try:
+        if time.time() - os.stat(proc_path).st_mtime <= 1800:
+            print(json.dumps({"requeued": 0, "dead": 0, "skipped": "lease touched"}))
+            sys.exit(0)
+    except OSError:
+        print(json.dumps({"requeued": 0, "dead": 0, "skipped": "lease gone"}))
+        sys.exit(0)
+    # Dedupe against what is already queued or already answered: a
+    # subagent that delivered but died before deleting its lease, or
+    # an item already requeued by an earlier pass, must not be queued
+    # a second time.
+    known_ids = set()
+    hook_dir = os.path.dirname(inbox_path)
+    try:
+        known_ids.update(
+            ("update_id", line.strip()) for line in
+            open(os.path.join(hook_dir, "sent-ids.txt"), encoding="utf-8")
+            if line.strip())
+    except OSError:
+        pass
+    try:
+        for line in open(inbox_path, encoding="utf-8"):
+            try:
+                queued = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(queued, dict):
+                if queued.get("update_id") is not None:
+                    known_ids.add(("update_id", str(queued["update_id"])))
+    except OSError:
+        pass
     try:
         lines = open(proc_path, encoding="utf-8").read().splitlines()
     except OSError:
@@ -64,6 +113,11 @@ with open(lock_path, "w") as lock_f:
             item = {"raw": line[:2000]}
         if not isinstance(item, dict):
             item = {"raw": str(item)[:2000]}
+        item_ids = {("update_id", str(item["update_id"]))} \
+            if item.get("update_id") is not None else set()
+        if item_ids & known_ids:
+            continue  # already queued or already answered
+        known_ids.update(item_ids)
         attempt = item.get("attempt", 0)
         attempt = attempt + 1 if isinstance(attempt, int) else 1
         item["attempt"] = attempt
@@ -93,7 +147,7 @@ fi
 
 # --- Backlog: unprocessed messages left in the inbox? ---
 backlog_count=0
-[ -f "$INBOX" ] && backlog_count=$(wc -l < "$INBOX" | tr -d ' ')
+[ -f "$INBOX" ] && backlog_count=$(awk 'END{print NR+0}' "$INBOX")
 last_wake=0
 [ -f "$LAST_WAKE" ] && last_wake=$(cat "$LAST_WAKE" 2>/dev/null || echo 0)
 case "$last_wake" in ''|*[!0-9]*) last_wake=0 ;; esac
@@ -147,18 +201,45 @@ if ! python3 "$TG_HELPER" updates --timeout 27 > "$UPDATES_JSON" 2>"$POLL_ERR"; 
   fi
   silent "telegram updates call failed"
 fi
-[ "$DRY" != "1" ] && echo 0 > "$FAILURES"
+# NOTE: do not reset the failure counter here. Resetting after a
+# successful poll but before the filter ran meant a filter that failed
+# every time only ever counted 1, so the >=3 error wake never fired.
+# The counter resets below, once the filter has also succeeded.
+[ "$DRY" != "1" ] && now_s > "$TG_STATE/heartbeat.txt"
 
 # --- Filter updates with python: queue only messages Muse should answer. ---
 # Prints one JSON summary line: {ok, total, qualifying, ignored, max_id, preview}
 SUMMARY="$(python3 - "$UPDATES_JSON" "$INBOX" "$INBOX_LOCK" "$DRY" <<'PYEOF'
-import json, sys
+import json, os, sys
 updates_path, inbox_path, inbox_lock, dry = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-# Fill in your own numeric IDs: bot id from getme, your Telegram user id,
-# and the chat ids of the DM and groups the bot should answer in.
-BOT_ID = YOUR_BOT_ID
-USER_ID = YOUR_USER_ID
-ALLOWED_CHATS = {YOUR_USER_ID, YOUR_GROUP_ID, YOUR_SECOND_GROUP_ID}
+# Identity from the environment (see the exports at the top of this
+# script). Missing/invalid config is a loud filter error — the offset
+# is not advanced and the failure counter wakes the owner — never a
+# silent drop of every message.
+def _int_env(name):
+    raw = os.environ.get(name, "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+BOT_ID = _int_env("TELEGRAM_BOT_ID")
+USER_ID = _int_env("TELEGRAM_USER_ID")
+BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+ALLOWED_CHATS = set()
+for part in os.environ.get("TELEGRAM_ALLOWED_CHATS", "").split(","):
+    part = part.strip()
+    if part:
+        try:
+            ALLOWED_CHATS.add(int(part))
+        except ValueError:
+            pass
+if USER_ID is not None:
+    ALLOWED_CHATS.add(USER_ID)
+if BOT_ID is None or USER_ID is None or not BOT_USERNAME:
+    print(json.dumps({"ok": False, "error":
+        "TELEGRAM_BOT_ID, TELEGRAM_USER_ID and TELEGRAM_BOT_USERNAME "
+        "must be set in the hook environment"}))
+    sys.exit(0)
 
 def attachment_of(msg):
     """Normalise the first attachment in a message, or return None."""
@@ -223,16 +304,26 @@ for upd in results:
     if not text and not attachment:
         continue
     frm = msg.get("from") if isinstance(msg.get("from"), dict) else {}
-    if frm.get("id") != USER_ID:
-        continue
+    from_id = frm.get("id")
+    if from_id == BOT_ID:
+        continue  # never answer the bot's own messages (loop guard)
     chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
     chat_id = chat.get("id")
     if chat_id not in ALLOWED_CHATS:
         continue
-    if chat_id != USER_ID:
+    if chat.get("type") == "private" or chat_id == USER_ID:
+        # DM: only the owner. A DM from anyone else is ignored even if
+        # its chat id was listed by mistake.
+        if from_id != USER_ID:
+            continue
+    else:
+        # Group: anyone may ask, but only by tagging the bot, replying
+        # to the bot's own message, or sending a '/' command. (This
+        # used to also require from_id == USER_ID, so other members
+        # tagging the bot were silently ignored.)
         reply_to = msg.get("reply_to_message") if isinstance(msg.get("reply_to_message"), dict) else {}
         reply_from = (reply_to.get("from") if isinstance(reply_to.get("from"), dict) else {}).get("id")
-        if ("@YOUR_BOT_USERNAME" not in text
+        if (("@" + BOT_USERNAME).lower() not in text.lower()
                 and reply_from != BOT_ID
                 and not text.startswith("/")):
             continue
@@ -241,22 +332,53 @@ for upd in results:
         "message_id": msg.get("message_id"),
         "chat_id": chat_id,
         "thread_id": msg.get("message_thread_id"),
-        "from_id": USER_ID,
+        "from_id": from_id,
+        "from_username": frm.get("username"),
         "text": text,
         "attachment": attachment,
         "quoted": quoted_of(msg),
         "attempt": 0,
         "date": msg.get("date"),
     })
+queued = 0
 if dry != "1" and qualifying:
     import fcntl
     with open(inbox_lock, "w") as lock_f:
         fcntl.flock(lock_f, fcntl.LOCK_EX)
-        with open(inbox_path, "a", encoding="utf-8") as out:
-            for item in qualifying:
-                out.write(json.dumps(item, ensure_ascii=False) + "\n")
-            out.flush()
-            import os; os.fsync(out.fileno())
+        # Dedupe under the same lock the worker drains with: if the
+        # offset write failed after a previous poll queued this batch,
+        # Telegram redelivers it and queueing it again means a
+        # duplicate reply. Skip update_ids already queued or answered.
+        known = set()
+        hook_dir = os.path.dirname(inbox_path)
+        try:
+            known.update(line.strip() for line in
+                         open(os.path.join(hook_dir, "sent-ids.txt"),
+                              encoding="utf-8") if line.strip())
+        except OSError:
+            pass
+        try:
+            for line in open(inbox_path, encoding="utf-8"):
+                try:
+                    queued_item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(queued_item, dict) \
+                        and queued_item.get("update_id") is not None:
+                    known.add(str(queued_item["update_id"]))
+        except OSError:
+            pass
+        fresh = [item for item in qualifying
+                 if str(item.get("update_id")) not in known]
+        if fresh:
+            with open(inbox_path, "a", encoding="utf-8") as out:
+                for item in fresh:
+                    out.write(json.dumps(item, ensure_ascii=False) + "\n")
+                out.flush()
+                os.fsync(out.fileno())
+        queued = len(fresh)
+else:
+    queued = len(qualifying)
 preview = ""
 if qualifying:
     first = qualifying[0]
@@ -264,8 +386,8 @@ if qualifying:
 print(json.dumps({
     "ok": True,
     "total": len(results),
-    "qualifying": len(qualifying),
-    "ignored": len(results) - len(qualifying),
+    "qualifying": queued,
+    "ignored": len(results) - queued,
     "max_id": max_id,
     "preview": preview,
 }, ensure_ascii=False))
@@ -291,6 +413,7 @@ if [ "$filter_ok" != "true" ]; then
   fi
   silent "telegram updates filter failed, offset not advanced"
 fi
+[ "$DRY" != "1" ] && echo 0 > "$FAILURES"
 
 # --- Advance the offset (live mode only, only after queueing). ---
 max_id="$(printf '%s' "$SUMMARY" | jq -r '.max_id' 2>/dev/null || echo null)"

@@ -12,6 +12,10 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# Run as the bridge owner, never root: a root poller creates
+# root-owned state/inbox files the (non-root) worker then cannot
+# drain or mark, and a compromised poller would own the host.
+User=YOUR_USER
 Environment=HOME=/home/YOUR_USER
 # Add proxy/CA Environment= lines here if your host needs them.
 Environment=ZALO_USER_ID=YOUR_USER_ID

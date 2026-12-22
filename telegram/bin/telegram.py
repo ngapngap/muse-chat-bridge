@@ -54,6 +54,7 @@ import json
 import mimetypes
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -114,9 +115,22 @@ def call(method, payload=None, query=None, http_timeout=30):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data else {}
     request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=http_timeout) as response:
-        result = read_json_response(response)
-    if isinstance(result, dict) and result.get("ok") is False:
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=http_timeout) as response:
+            result = read_json_response(response)
+    except urllib.error.HTTPError as exc:
+        # Telegram answers 401/409/429 etc. as HTTP errors with a JSON
+        # body; without this the error_code/retry_after below is dead
+        # code and callers only see a traceback.
+        try:
+            result = json.loads(exc.read().decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            raise RuntimeError(f"telegram {method} failed: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"telegram {method} network error: {exc}") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError(f"telegram {method} returned non-object JSON")
+    if result.get("ok") is False:
         retry = (result.get("parameters") or {}).get("retry_after")
         raise RuntimeError(
             f"telegram {method} failed: {result.get('error_code')} "
@@ -164,10 +178,23 @@ def send_upload(chat_id, field_name, file_path, caption=None, thread_id=None,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=120) as response:
-        result = read_json_response(response)
-    if isinstance(result, dict) and result.get("ok") is False:
-        raise RuntimeError(f"telegram {method} failed: {result.get('error_code')} {result.get('description')}")
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=120) as response:
+            result = read_json_response(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            result = json.loads(exc.read().decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            raise RuntimeError(f"telegram {method} failed: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"telegram {method} network error: {exc}") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError(f"telegram {method} returned non-object JSON")
+    if result.get("ok") is False:
+        retry = (result.get("parameters") or {}).get("retry_after")
+        raise RuntimeError(
+            f"telegram {method} failed: {result.get('error_code')} "
+            f"{result.get('description')}" + (f" retry_after={retry}" if retry else ""))
     return result
 
 
@@ -222,18 +249,24 @@ def sent_ids():
 
 def mark_sent(update_id):
     HOOK_STATE.mkdir(parents=True, exist_ok=True)
-    with open(SENT_IDS_FILE, "a+", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.seek(0)
-        ids = [line.strip() for line in handle.read().splitlines() if line.strip()]
+    # Lock a sidecar file and replace atomically: truncating in place
+    # let a concurrent sent_ids() reader (which takes no lock) observe
+    # an empty file and pass the duplicate check.
+    with open(str(SENT_IDS_FILE) + ".lock", "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        ids = [line.strip() for line in
+               (SENT_IDS_FILE.read_text(encoding="utf-8").splitlines()
+                if SENT_IDS_FILE.exists() else []) if line.strip()]
         if str(update_id) not in ids:
             ids.append(str(update_id))
         ids = ids[-5000:]
-        handle.seek(0)
-        handle.truncate()
-        handle.write("\n".join(ids) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+        fd, tmp_name = tempfile.mkstemp(dir=str(HOOK_STATE),
+                                        prefix=".sent-ids-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(ids) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, SENT_IDS_FILE)
 
 
 def history_path(chat_id, thread_id):
@@ -247,7 +280,9 @@ def read_history(chat_id, thread_id, limit):
     except OSError:
         return []
     turns = []
-    for line in lines[-max(1, limit):]:
+    if limit <= 0:
+        return []
+    for line in lines[-limit:]:
         try:
             turns.append(json.loads(line))
         except ValueError:
@@ -291,6 +326,8 @@ def resolve_text(value, file_path, label):
 
 def checked_text(value, file_path):
     text = resolve_text(value, file_path, "text")
+    if not text.strip():
+        raise RuntimeError("text is empty")
     if len(text) > 4096:
         raise RuntimeError(f"text is {len(text)} chars, over the 4096 limit; split it into chunks")
     return text
@@ -316,6 +353,7 @@ def prep():
     if processing_file is not None:
         sent = sent_ids()
         cache = {}
+        seen_in_batch = set()
         for line in processing_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -324,8 +362,17 @@ def prep():
             except ValueError:
                 item = {"raw": line[:2000]}
             if isinstance(item, dict):
-                item["already_sent"] = str(item.get("update_id")) in sent
+                uid = item.get("update_id")
+                # A re-polled batch (offset write failed / crash after
+                # queueing) can put the same update in the inbox twice;
+                # answering both copies is a duplicate reply.
+                item["already_sent"] = (
+                    str(uid) in sent or (uid is not None and uid in seen_in_batch))
+                if uid is not None:
+                    seen_in_batch.add(uid)
                 key = (item.get("chat_id"), item.get("thread_id"))
+                if key[0] is None:
+                    cache[key] = []  # history_path would crash on int(None)
                 if key not in cache:
                     # Same prep-output trim as zalo.py: 3 turns,
                     # 300 chars/side; stored history untouched.
@@ -349,7 +396,9 @@ def reply(args):
     {text, user_text}. --no-mark for acks. Prints the sendMessage
     result so the worker can capture ack message_id."""
     payload = json.loads(sys.stdin.read())
-    text = payload["text"]
+    text = payload.get("text") if isinstance(payload, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("reply stdin JSON needs a non-empty \"text\"")
     if len(text) > 4096:
         raise RuntimeError(f"text is {len(text)} chars, over the 4096 limit; split it into chunks")
     if not args.no_mark and str(args.update_id) in sent_ids():
@@ -365,14 +414,30 @@ def reply(args):
     if not result.get("ok"):
         raise SystemExit(1)
     if not args.no_mark:
-        mark_sent(args.update_id)
-        append_history(args.chat_id, args.thread_id,
-                       payload.get("user_text", ""), text)
-    if args.cleanup_processing:
         try:
-            os.unlink(args.cleanup_processing)
-        except OSError:
-            pass
+            mark_sent(args.update_id)
+        except Exception as exc:  # already delivered; exiting non-zero
+            # would requeue and duplicate. Warn loudly instead.
+            print(f"warning: sent-mark failed: {exc}", file=sys.stderr)
+        try:
+            append_history(args.chat_id, args.thread_id,
+                           payload.get("user_text", ""), text)
+        except Exception as exc:  # reply already sent+marked; failing
+            # here would requeue it and send a duplicate.
+            print(f"warning: history-append failed: {exc}", file=sys.stderr)
+    if args.cleanup_processing:
+        # Only ever delete a processing file in the hook state dir,
+        # never an arbitrary path a caller passes by mistake.
+        target = Path(args.cleanup_processing).resolve()
+        if (target.parent == HOOK_STATE.resolve()
+                and target.name.startswith("processing-")
+                and target.suffix == ".jsonl"):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        else:
+            print(f"warning: refusing cleanup of {target}", file=sys.stderr)
 
 
 def main():
@@ -422,6 +487,8 @@ def main():
     sub.add_parser("get-offset")
     set_offset = sub.add_parser("set-offset")
     set_offset.add_argument("offset", type=int)
+    set_offset.add_argument("--force", action="store_true",
+                            help="allow moving the offset backwards")
     sent_check = sub.add_parser("sent-check")
     sent_check.add_argument("update_id")
     sent_mark = sub.add_parser("sent-mark")
@@ -497,6 +564,14 @@ def main():
             offset = read_offset()
             print(offset if offset is not None else "")
         elif args.command == "set-offset":
+            if args.offset < 0:
+                raise RuntimeError("offset must be >= 0")
+            current = read_offset()
+            if current is not None and args.offset < current and not args.force:
+                # A stale poll must not rewind the offset and re-deliver
+                # already-queued updates.
+                print(current)
+                return
             STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(dir=str(STATE_FILE.parent), prefix=".offset-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as handle:

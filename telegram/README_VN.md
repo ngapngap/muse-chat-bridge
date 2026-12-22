@@ -47,8 +47,11 @@ trên Telegram, cả chat riêng lẫn trong nhóm.
    gỡ bot khỏi nhóm và thêm lại. Kiểm tra bằng `getme`:
    `can_read_all_group_messages` phải là `true`. Privacy tắt để bot nhận
    đủ tin nhóm; việc lọc tin nào trả lời do hook tự làm.
-3. Điền bot id, user id và danh sách chat được phép (`ALLOWED_CHATS`)
-   trong `hooks/telegram-inbox.sh` và prompt worker.
+3. Đặt danh tính trong env của hook — `TELEGRAM_BOT_ID`,
+   `TELEGRAM_BOT_USERNAME`, `TELEGRAM_USER_ID`,
+   `TELEGRAM_ALLOWED_CHATS` (chat id DM + group, cách nhau dấu phẩy) —
+   và điền prompt worker. Chưa đặt đủ thì hook báo lỗi rõ ràng qua bộ
+   đếm lỗi chứ không lặng lẽ bỏ tin; không sửa placeholder trong script.
 4. Cài hook: đăng ký `hooks/telegram-inbox.sh` làm script của event hook
    chu kỳ 30 giây, prompt worker lấy từ `hooks/telegram-inbox-worker.md`.
 

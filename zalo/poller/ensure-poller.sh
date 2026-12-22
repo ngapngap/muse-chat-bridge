@@ -30,6 +30,16 @@ fail() { echo "ensure-poller: FAIL: $*"; exit 1; }
 
 [ -f "$UNIT_SRC" ] || fail "canonical unit missing: $UNIT_SRC"
 [ -f "$BRIDGE_DIR/zalo_poller.py" ] || fail "poller program missing: $BRIDGE_DIR/zalo_poller.py"
+# Refuse to install a template unit: unfilled YOUR_* placeholders
+# would run capture with a fake identity (every DM filtered out) or
+# as the wrong user, while looking successfully installed.
+if grep -q 'YOUR_' "$UNIT_SRC"; then
+  fail "unit still contains YOUR_* placeholders: fill in user, ids and paths in $UNIT_SRC first"
+fi
+unit_user="$(sed -n 's/^User=//p' "$UNIT_SRC" | head -n 1)"
+if [ -z "$unit_user" ] || [ "$unit_user" = "root" ] || [ "$unit_user" = "0" ]; then
+  fail "unit must set User= to the non-root bridge owner (got: '${unit_user:-<missing>}')"
+fi
 command -v systemctl >/dev/null 2>&1 || fail "systemctl not available"
 
 changed=0

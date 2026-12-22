@@ -84,9 +84,12 @@ or `both`), using the official Zalo Bot API.
    Muse's credential store (connector `custom.zalo`). The token never
    lives in the repo, in command arguments, or in logs.
 2. Fill in the bot name and the owner's user id in
-   `poller/zalo-poller.service` (`ZALO_BOT_NAMES`, `ZALO_USER_ID`), in
-   `hooks/zalo-inbox.sh`, and in the worker prompt. Adjust the paths
-   in the unit to your host.
+   `poller/zalo-poller.service` (`ZALO_BOT_NAMES`, `ZALO_USER_ID`,
+   optional `ZALO_BOT_ID`, and `User=` — the poller must not run as
+   root), set the same `ZALO_*` values in the hook environment, and
+   fill in the worker prompt. Adjust the paths in the unit to your
+   host. `ensure-poller.sh` refuses to install a unit that still
+   contains `YOUR_*` placeholders or runs as root.
 3. Install the poller service with `poller/ensure-poller.sh` (installs
    and enables the unit, starts it, checks the heartbeat), and
    schedule it again every 15 minutes as a recovery cron.

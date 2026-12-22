@@ -80,9 +80,12 @@ hoặc `both`), dùng Zalo Bot API chính thức.
    Muse (connector `custom.zalo`). Token không bao giờ nằm trong repo,
    trong tham số lệnh hay trong log.
 2. Điền tên bot, user id của chủ bot trong
-   `poller/zalo-poller.service` (`ZALO_BOT_NAMES`, `ZALO_USER_ID`),
-   trong `hooks/zalo-inbox.sh` và prompt worker. Sửa các đường dẫn
-   trong unit cho đúng máy của bạn.
+   `poller/zalo-poller.service` (`ZALO_BOT_NAMES`, `ZALO_USER_ID`,
+   `ZALO_BOT_ID` tuỳ chọn, và `User=` — poller không chạy root), đặt
+   cùng các giá trị `ZALO_*` trong env của hook, và điền prompt
+   worker. Sửa các đường dẫn trong unit cho đúng máy của bạn.
+   `ensure-poller.sh` từ chối cài unit còn placeholder `YOUR_*`
+   hoặc chạy root.
 3. Cài service poller bằng `poller/ensure-poller.sh` (cài và bật unit,
    khởi động, kiểm tra heartbeat), đồng thời đặt cron chạy lại script
    này mỗi 15 phút để phục hồi.
