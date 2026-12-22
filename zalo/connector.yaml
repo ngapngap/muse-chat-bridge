@@ -1,0 +1,5 @@
+id: "custom.zalo"
+title: "Zalo"
+description: "Use Zalo through its registered Bot API."
+include_in_prompt: true
+require_auth: true

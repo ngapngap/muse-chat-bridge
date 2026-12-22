@@ -1,0 +1,29 @@
+[Unit]
+Description=Zalo getUpdates continuous capture (YOUR_BOT_DISPLAY_NAME bridge)
+Documentation=file:///home/YOUR_USER/workspace/custom-connectors/custom.zalo/POLLING.md
+# Zalo does not retain updates while no long-poll is active, so capture
+# runs here, independent of the Muse hook scheduler. The zalo-inbox
+# hook only wakes workers and revives this service.
+# StartLimit disabled: while another consumer holds poll.lock (old hook
+# run during cutover, or the hook's degraded fallback) the poller exits
+# 75 and Restart=always retries every 2s — that can legitimately last
+# minutes and must not trip the start limit. RestartSec bounds the rate.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=HOME=/home/YOUR_USER
+# Add proxy/CA Environment= lines here if your host needs them.
+Environment=ZALO_USER_ID=YOUR_USER_ID
+Environment="ZALO_BOT_NAMES=YOUR_BOT_DISPLAY_NAME,YOUR_BOT_ACCOUNT_NAME"
+Environment="NO_PROXY=localhost,127.0.0.1,::1,[::1]" "no_proxy=localhost,127.0.0.1,::1,[::1]"
+WorkingDirectory=/home/YOUR_USER/workspace/zalo-bridge
+ExecStart=/usr/bin/python3 /home/YOUR_USER/workspace/zalo-bridge/zalo_poller.py
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=default.target
