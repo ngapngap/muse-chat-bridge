@@ -31,6 +31,15 @@ Commands:
                                      print recent Q&A turns as JSON lines
   history-append --chat-id ID [--thread-id N] --user TEXT --assistant TEXT
                                      append one Q&A turn, keep the last 20
+  prep                               drain inbox atomically; print JSON
+                                     {processing_file, items[]} annotated
+                                     already_sent + history
+  reply --chat-id ID --update-id ID [--thread-id N]
+        [--reply-to-message-id N] [--no-mark]
+        [--cleanup-processing PATH]
+                                     stdin JSON {text, user_text}: send,
+                                     then sent-mark + history-append in
+                                     the same process (fast path)
 
 Offset rule for the polling job: after handling every update returned by
 `updates`, store max(update_id) + 1 with `set-offset`, even for updates
@@ -287,6 +296,77 @@ def checked_text(value, file_path):
     return text
 
 
+def prep():
+    """Drain the inbox in one call (see zalo.py prep for rationale:
+    sequential worker tool calls, not helper latency, dominated
+    light-reply time)."""
+    import secrets
+    import time
+    HOOK_STATE.mkdir(parents=True, exist_ok=True)
+    inbox = HOOK_STATE / "inbox.jsonl"
+    processing_file = None
+    items = []
+    with open(HOOK_STATE / "inbox.lock", "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        if inbox.exists() and inbox.stat().st_size > 0:
+            processing_file = HOOK_STATE / (
+                f"processing-{int(time.time())}-{os.getpid()}-"
+                f"{secrets.randbelow(900000) + 100000}.jsonl")
+            os.replace(inbox, processing_file)
+    if processing_file is not None:
+        sent = sent_ids()
+        cache = {}
+        for line in processing_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                item = {"raw": line[:2000]}
+            if isinstance(item, dict):
+                item["already_sent"] = str(item.get("update_id")) in sent
+                key = (item.get("chat_id"), item.get("thread_id"))
+                if key not in cache:
+                    cache[key] = read_history(key[0], key[1], 6)
+                item["history"] = cache[key]
+            items.append(item)
+    print(json.dumps({
+        "processing_file": str(processing_file) if processing_file else None,
+        "items": items,
+    }, ensure_ascii=False))
+
+
+def reply(args):
+    """Send + sent-mark + history-append in one process; stdin JSON
+    {text, user_text}. --no-mark for acks. Prints the sendMessage
+    result so the worker can capture ack message_id."""
+    payload = json.loads(sys.stdin.read())
+    text = payload["text"]
+    if len(text) > 4096:
+        raise RuntimeError(f"text is {len(text)} chars, over the 4096 limit; split it into chunks")
+    if not args.no_mark and str(args.update_id) in sent_ids():
+        print(json.dumps({"ok": True, "skipped": "already_sent"}))
+        return
+    body = {"chat_id": int(args.chat_id), "text": text}
+    if args.thread_id is not None:
+        body["message_thread_id"] = args.thread_id
+    if args.reply_to_message_id is not None:
+        body["reply_parameters"] = {"message_id": args.reply_to_message_id}
+    result = call("sendMessage", payload=body)
+    print(json.dumps(result, ensure_ascii=False))
+    if not result.get("ok"):
+        raise SystemExit(1)
+    if not args.no_mark:
+        mark_sent(args.update_id)
+        append_history(args.chat_id, args.thread_id,
+                       payload.get("user_text", ""), text)
+    if args.cleanup_processing:
+        try:
+            os.unlink(args.cleanup_processing)
+        except OSError:
+            pass
+
+
 def main():
     parser = argparse.ArgumentParser(description="Telegram Bot API helper")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -349,6 +429,14 @@ def main():
     history_append.add_argument("--user-file", default=None)
     history_append.add_argument("--assistant", default=None)
     history_append.add_argument("--assistant-file", default=None)
+    sub.add_parser("prep")
+    reply_parser = sub.add_parser("reply")
+    reply_parser.add_argument("--chat-id", required=True)
+    reply_parser.add_argument("--update-id", required=True)
+    reply_parser.add_argument("--thread-id", type=int, default=None)
+    reply_parser.add_argument("--reply-to-message-id", type=int, default=None)
+    reply_parser.add_argument("--no-mark", action="store_true")
+    reply_parser.add_argument("--cleanup-processing", default=None)
     args = parser.parse_args()
 
     try:
@@ -422,6 +510,10 @@ def main():
         elif args.command == "history":
             for turn in read_history(args.chat_id, args.thread_id, args.limit):
                 print(json.dumps(turn, ensure_ascii=False))
+        elif args.command == "prep":
+            prep()
+        elif args.command == "reply":
+            reply(args)
         elif args.command == "history-append":
             print(json.dumps(append_history(args.chat_id, args.thread_id,
                                             resolve_text(args.user, args.user_file, "user"),

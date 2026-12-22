@@ -186,3 +186,14 @@ history-append, then deletes the record. Ack is never sent-marked.
 If the subagent dies, the record goes stale after 30m and the hook
 requeues attempt+1 (dead-letter at cap); sent-check prevents a
 duplicate final answer. Light replies may overtake heavy results.
+
+## Light-reply fast path (worker latency)
+
+Same fix as the Zalo bridge (trivial replies measured 28-66s there):
+each sequential worker tool call costs a full model turn, while
+helper calls take <=1.3s. The worker prompt now requires exactly two
+tool calls for a single light message: `telegram.py prep` (atomic
+drain + already-sent + history) then `telegram.py reply` (send +
+sent-mark + history-append, stdin JSON, no typing indicator, no
+MEMORY/connector re-reads). Acks use `reply --no-mark` and still
+return the ack message_id for later edit-into-result.
